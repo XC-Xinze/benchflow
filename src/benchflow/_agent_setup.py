@@ -115,6 +115,14 @@ async def deploy_skills(
                 f"mkdir -p {q_expanded} && cp -r {q_skills}/. {q_expanded}/ 2>/dev/null"
             )
         if parts:
+            # mkdir runs as root; without this chown the parent dir (e.g.
+            # /home/agent/.claude/) is left root-owned and the sandbox user
+            # later gets EACCES trying to write peer files there at runtime
+            # (claude-agent-acp's /home/agent/.claude/session-env, etc.).
+            if sandbox_user:
+                parts.append(
+                    f"chown -R {sandbox_user}:{sandbox_user} {shlex.quote(home)}"
+                )
             await env.exec("; ".join(parts), timeout_sec=15)
             logger.info(
                 f"Skills distributed to {len(parts)} paths for {agent_cfg.name}"

@@ -77,6 +77,17 @@ def inject_vertex_credentials(agent_env: dict[str, str], model: str) -> None:
             f"GOOGLE_CLOUD_PROJECT required for Vertex AI model {model!r}. "
             f"Export it or pass via --ae GOOGLE_CLOUD_PROJECT=<project>"
         )
+    # For anthropic-vertex/, switch Claude Code (and any wrapper that uses
+    # it, e.g. claude-agent-acp) into its native Vertex mode. Otherwise the
+    # SDK treats ANTHROPIC_BASE_URL as a plain Anthropic-API proxy and POSTs
+    # to /v1/messages — Vertex returns "model not found". Harmless for non-
+    # Claude-Code agents (they ignore these vars).
+    if model.startswith("anthropic-vertex/"):
+        agent_env.setdefault("CLAUDE_CODE_USE_VERTEX", "1")
+        agent_env.setdefault(
+            "ANTHROPIC_VERTEX_PROJECT_ID", agent_env["GOOGLE_CLOUD_PROJECT"]
+        )
+        agent_env.setdefault("CLOUD_ML_REGION", agent_env["GOOGLE_CLOUD_LOCATION"])
 
 
 def resolve_provider_env(
@@ -118,6 +129,23 @@ def resolve_provider_env(
             _key = agent_env.get(_prov_cfg.auth_env, "")
             if _key:
                 agent_env.setdefault("BENCHFLOW_PROVIDER_API_KEY", _key)
+        elif _prov_cfg.auth_type == "adc":
+            # Vertex/ADC providers: turn the host's ADC creds into a bearer
+            # token so agents that route via env_mapping → ANTHROPIC_AUTH_TOKEN
+            # (e.g. claude-agent-acp) can authenticate. Token is short-lived
+            # (~1h) — fine for single trials, may need refresh inside long
+            # batch runs.
+            from benchflow.agents.openclaw_acp_shim import _get_adc_token
+
+            try:
+                agent_env.setdefault("BENCHFLOW_PROVIDER_API_KEY", _get_adc_token())
+            except Exception as e:
+                logger.warning(
+                    "ADC bearer-token fetch failed for %s: %s — agents that "
+                    "depend on env_mapping → AUTH_TOKEN may fail to authenticate",
+                    _prov_name,
+                    e,
+                )
     # Apply agent env_mapping: translate BENCHFLOW_PROVIDER_* → agent-native vars
     if agent_cfg and agent_cfg.env_mapping:
         for src, dst in agent_cfg.env_mapping.items():
