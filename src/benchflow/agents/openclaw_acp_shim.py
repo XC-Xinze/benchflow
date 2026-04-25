@@ -135,12 +135,18 @@ def setup_gcloud_adc():
     adc_path.parent.mkdir(parents=True, exist_ok=True)
     adc_path.write_text(adc_json)
     os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(adc_path)
-    # Enable the google plugin so openclaw recognizes google-vertex/ models
-    subprocess.run(
-        ["openclaw", "plugins", "enable", "google"],
-        capture_output=True,
-        timeout=10,
-    )
+    # Enable the google plugin so openclaw recognizes google-vertex/ models.
+    # Idempotent: tolerate timeout / non-zero exit so a slow first install
+    # doesn't kill the ACP session — subsequent runs see it already enabled.
+    try:
+        subprocess.run(
+            ["openclaw", "plugins", "enable", "google"],
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning("openclaw plugins enable google timed out; continuing")
 
 
 def _get_adc_token() -> str:
@@ -634,30 +640,19 @@ def main():
                     env={**os.environ},
                 )
 
-                # Surface stderr as agent thought (for debugging)
-                if result.stderr and result.stderr.strip():
-                    send(
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "session/update",
-                            "params": {
-                                "sessionId": session_id,
-                                "update": {
-                                    "sessionUpdate": "agent_thought",
-                                    "text": f"[openclaw stderr]\n{result.stderr[:_DIAG_TRUNCATE]}",
-                                },
-                            },
-                        }
-                    )
+                # openclaw `--json` mode writes its response payload to
+                # stderr (not stdout), at least in current builds. Pick
+                # whichever stream actually carries content; prefer stdout
+                # if both have it, since that's the conventional channel.
+                payload = result.stdout if (result.stdout or "").strip() else (result.stderr or "")
 
                 # Parse openclaw's session JSONL for full trajectory
                 # Extract session ID from JSON output (may be multi-line)
                 oc_session_id = None
                 try:
-                    # openclaw --json output can be multi-line pretty-printed
-                    stdout = result.stdout.strip()
-                    if stdout:
-                        response_data = json.loads(stdout)
+                    stripped = payload.strip()
+                    if stripped:
+                        response_data = json.loads(stripped)
                         oc_session_id = (
                             response_data.get("meta", {})
                             .get("agentMeta", {})
@@ -667,7 +662,7 @@ def main():
                     # Try finding sessionId in raw output
                     import re
 
-                    m = re.search(r'"sessionId"\s*:\s*"([^"]+)"', result.stdout or "")
+                    m = re.search(r'"sessionId"\s*:\s*"([^"]+)"', payload)
                     if m:
                         oc_session_id = m.group(1)
 
@@ -705,12 +700,14 @@ def main():
                 # If no JSONL trajectory, fall back to text response
                 if not session_jsonl:
                     try:
-                        response = json.loads(result.stdout)
-                        agent_text = response.get("payloads", [{}])[0].get("text", "")
-                    except (json.JSONDecodeError, IndexError, KeyError):
-                        agent_text = (
-                            result.stdout[:_DIAG_TRUNCATE] if result.stdout else ""
+                        response = json.loads(payload)
+                        agent_text = "\n\n".join(
+                            p.get("text", "")
+                            for p in response.get("payloads", [])
+                            if p.get("text")
                         )
+                    except (json.JSONDecodeError, IndexError, KeyError):
+                        agent_text = payload[:_DIAG_TRUNCATE] if payload else ""
 
                     if agent_text:
                         send(

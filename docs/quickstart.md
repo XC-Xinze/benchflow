@@ -35,7 +35,15 @@ BenchFlow will:
 3. Install the Gemini CLI agent
 4. Send the task instruction via ACP
 5. Run the verifier
-6. Print the reward (0.0 or 1.0)
+6. Print the reward (0.0 or 1.0) and the trial directory path
+
+## Inspect results
+
+```bash
+bench eval list                  # table of recent runs with reward/agent/model
+bench eval show latest           # full detail: tool calls + verifier failures
+bench eval show <trial-name>     # the trial name printed by `eval create`
+```
 
 ## Run a full benchmark
 

@@ -742,9 +742,21 @@ def eval_create(
         Path | None,
         typer.Option("--skills-dir", "-s", help="Skills directory to deploy"),
     ] = None,
+    agent_env: Annotated[
+        list[str] | None,
+        typer.Option("--agent-env", "--ae", help="Agent env var (KEY=VALUE)"),
+    ] = None,
 ) -> None:
     """Run an evaluation — single task or batch."""
     from benchflow.job import Job, JobConfig
+
+    parsed_env: dict[str, str] = {}
+    for entry in agent_env or []:
+        if "=" not in entry:
+            console.print(f"[red]Invalid env var: {entry}[/red]")
+            raise typer.Exit(1)
+        key, value = entry.split("=", 1)
+        parsed_env[key] = value
 
     if config_file:
         j = Job.from_yaml(config_file)
@@ -768,6 +780,7 @@ def eval_create(
                 jobs_dir=jobs_dir,
                 agent=agent,
                 model=eff_model,
+                agent_env=parsed_env or None,
                 skills_dir=str(skills_dir) if skills_dir else None,
             )
 
@@ -781,6 +794,14 @@ def eval_create(
             console.print(f"[bold]Agent:[/bold] {agent} ({eff_model or 'no model'})")
             console.print(f"[bold]Reward:[/bold] {reward}")
             console.print(f"[bold]Tool calls:[/bold] {run_result.n_tool_calls}")
+            trial_match = next(
+                Path(jobs_dir).glob(f"*/{run_result.trial_name}"), None
+            )
+            if trial_match is not None:
+                console.print(f"[bold]Trial:[/bold] {trial_match}")
+                console.print(
+                    f"[dim]Inspect: bench eval show {run_result.trial_name}[/dim]"
+                )
             if run_result.error:
                 console.print(f"[red]Error:[/red] {run_result.error}")
         else:
@@ -794,6 +815,7 @@ def eval_create(
                     environment=environment,
                     concurrency=concurrency,
                     sandbox_user=sandbox_user,
+                    agent_env=parsed_env,
                     skills_dir=str(skills_dir) if skills_dir else None,
                 ),
             )
@@ -813,33 +835,206 @@ def eval_list(
         Path,
         typer.Argument(help="Jobs directory to list"),
     ] = Path("jobs"),
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="Max rows to show (newest first)"),
+    ] = 20,
 ) -> None:
-    """List completed evaluations."""
+    """List completed evaluations.
+
+    For batch jobs (with summary.json) shows aggregate pass rate.
+    For single-task jobs (no summary.json) reads the lone trial's
+    result.json so agent/model/reward are visible at a glance.
+    """
     if not jobs_dir.exists():
         console.print(f"[yellow]No jobs directory: {jobs_dir}[/yellow]")
         return
 
     table = Table(title="Evaluations")
     table.add_column("Job", style="cyan")
-    table.add_column("Tasks", justify="right")
-    table.add_column("Summary")
+    table.add_column("Task / Score", style="white")
+    table.add_column("Agent", style="green")
+    table.add_column("Model", style="yellow")
+    table.add_column("Reward", justify="right")
 
-    for d in sorted(jobs_dir.iterdir()):
+    rows = []
+    for d in sorted(jobs_dir.iterdir(), reverse=True):
         if not d.is_dir():
             continue
         summary = d / "summary.json"
         if summary.exists():
             data = json.loads(summary.read_text())
-            table.add_row(
+            score = data.get("score")
+            score_str = f"{score:.0%}" if isinstance(score, (int, float)) else "?"
+            rows.append((
                 d.name,
-                str(data.get("total", "?")),
-                f"{data.get('passed', '?')}/{data.get('total', '?')} ({data.get('score', '?')})",
-            )
-        else:
-            sub_count = sum(1 for s in d.iterdir() if s.is_dir())
-            table.add_row(d.name, str(sub_count), "[dim]no summary[/dim]")
+                f"{data.get('passed', '?')}/{data.get('total', '?')} ({score_str})",
+                data.get("agent", "?"),
+                data.get("model") or "-",
+                "-",
+            ))
+            continue
 
+        # No summary — find the trial result.json (single-task or first child)
+        trial_results = list(d.glob("*/result.json"))
+        if not trial_results:
+            rows.append((d.name, "[dim]empty[/dim]", "-", "-", "-"))
+            continue
+        try:
+            data = json.loads(trial_results[0].read_text())
+        except (json.JSONDecodeError, OSError):
+            rows.append((d.name, "[dim]unreadable[/dim]", "-", "-", "-"))
+            continue
+        reward = (data.get("rewards") or {}).get("reward")
+        reward_str = (
+            f"{reward}" if reward is not None else "[dim]-[/dim]"
+        )
+        rows.append((
+            d.name,
+            data.get("task_name", "?"),
+            data.get("agent") or "?",
+            data.get("model") or "-",
+            reward_str,
+        ))
+
+    for row in rows[:limit]:
+        table.add_row(*row)
     console.print(table)
+
+
+def _resolve_trial_dir(trial_ref: str, jobs_dir: Path) -> Path | None:
+    """Resolve a trial reference to its directory.
+
+    Accepts:
+      - absolute / relative path to the trial dir
+      - bare trial name (e.g. ``my-task__abc12345``) — searches jobs_dir
+      - ``latest`` — newest trial under jobs_dir by mtime
+    """
+    p = Path(trial_ref)
+    if p.exists() and p.is_dir() and (p / "result.json").exists():
+        return p
+
+    if not jobs_dir.exists():
+        return None
+
+    if trial_ref == "latest":
+        candidates = sorted(
+            jobs_dir.glob("*/*/result.json"),
+            key=lambda f: f.stat().st_mtime,
+            reverse=True,
+        )
+        return candidates[0].parent if candidates else None
+
+    matches = list(jobs_dir.glob(f"*/{trial_ref}"))
+    if matches:
+        return matches[0]
+    matches = list(jobs_dir.glob(f"*/{trial_ref}*"))
+    return matches[0] if matches else None
+
+
+@eval_app.command("show")
+def eval_show(
+    trial: Annotated[
+        str,
+        typer.Argument(
+            help="Trial dir, trial name (e.g. my-task__abc), or 'latest'"
+        ),
+    ],
+    jobs_dir: Annotated[
+        Path,
+        typer.Option("--jobs-dir", "-o", help="Jobs directory to search"),
+    ] = Path("jobs"),
+    full: Annotated[
+        bool,
+        typer.Option("--full", help="Print full tool call content (long output)"),
+    ] = False,
+) -> None:
+    """Pretty-print a trial: reward, tool calls, verifier failures."""
+    trial_dir = _resolve_trial_dir(trial, jobs_dir)
+    if trial_dir is None:
+        console.print(f"[red]No trial matching {trial!r} under {jobs_dir}[/red]")
+        raise typer.Exit(1)
+
+    result_path = trial_dir / "result.json"
+    if not result_path.exists():
+        console.print(f"[red]{trial_dir} has no result.json[/red]")
+        raise typer.Exit(1)
+    result = json.loads(result_path.read_text())
+
+    # ── Header
+    console.print(f"\n[bold cyan]{trial_dir}[/bold cyan]")
+    console.print(f"[bold]Task:[/bold] {result.get('task_name', '?')}")
+    console.print(
+        f"[bold]Agent:[/bold] {result.get('agent') or '?'} "
+        f"({result.get('model') or 'no model'})"
+    )
+    reward = (result.get("rewards") or {}).get("reward")
+    console.print(f"[bold]Reward:[/bold] {reward}")
+    console.print(
+        f"[bold]Tool calls:[/bold] {result.get('n_tool_calls', 0)}  "
+        f"[bold]Prompts:[/bold] {result.get('n_prompts', 0)}"
+    )
+    timing = result.get("timing") or {}
+    if timing:
+        console.print(
+            f"[bold]Timing:[/bold] setup={timing.get('agent_setup', 0):.0f}s  "
+            f"exec={timing.get('agent_execution', 0):.0f}s  "
+            f"total={timing.get('total', 0):.0f}s"
+        )
+    if result.get("error"):
+        console.print(f"[red]Agent error:[/red] {result['error']}")
+    if result.get("verifier_error"):
+        console.print(f"[red]Verifier error:[/red] {result['verifier_error']}")
+
+    # ── Tool calls
+    traj_path = trial_dir / "trajectory" / "acp_trajectory.jsonl"
+    if traj_path.exists() and traj_path.stat().st_size > 0:
+        console.print("\n[bold]Tool calls:[/bold]")
+        for i, line in enumerate(traj_path.read_text().splitlines(), 1):
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if entry.get("type") != "tool_call":
+                continue
+            kind = entry.get("kind", "?")
+            title = entry.get("title", "")
+            status = entry.get("status", "")
+            console.print(f"  {i:>3}. [{kind}] {title}  [dim]{status}[/dim]")
+            if full:
+                for c in entry.get("content", []):
+                    txt = c.get("content", {}).get("text", "")
+                    if txt:
+                        console.print(f"      [dim]{txt[:600]}[/dim]")
+    else:
+        console.print("\n[dim](no trajectory captured)[/dim]")
+
+    # ── Verifier
+    ctrf_path = trial_dir / "verifier" / "ctrf.json"
+    if ctrf_path.exists():
+        try:
+            ctrf = json.loads(ctrf_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            ctrf = {}
+        summary = (ctrf.get("results") or {}).get("summary") or {}
+        if summary:
+            console.print(
+                f"\n[bold]Verifier:[/bold] {summary.get('passed', 0)} passed, "
+                f"{summary.get('failed', 0)} failed, "
+                f"{summary.get('skipped', 0)} skipped "
+                f"of {summary.get('tests', 0)} tests"
+            )
+        failed = [
+            t for t in ((ctrf.get("results") or {}).get("tests") or [])
+            if t.get("status") == "failed"
+        ]
+        if failed:
+            console.print("[bold]Failures:[/bold]")
+            for t in failed[:20]:
+                msg = (t.get("message") or "").splitlines()[0][:120]
+                console.print(f"  • {t.get('name', '?')}  [dim]{msg}[/dim]")
+            if len(failed) > 20:
+                console.print(f"  [dim]… and {len(failed) - 20} more[/dim]")
 
 
 train_app = typer.Typer(help="Training and RL optimization commands.")

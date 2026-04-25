@@ -47,20 +47,63 @@ bench eval create \
 |------|---------|-------------|
 | `--config`, `-f` | — | YAML config file |
 | `--tasks-dir`, `-t` | — | Task dir (single task with task.toml, or parent of many tasks) |
-| `--agent`, `-a` | `gemini` | Agent name |
-| `--model`, `-m` | `gemini-3.1-flash-lite-preview` | Model ID |
+| `--agent`, `-a` | `claude-agent-acp` | Agent name from registry |
+| `--model`, `-m` | agent default | Model ID; prefix with `anthropic-vertex/`, `google-vertex/` etc. to route via Vertex |
 | `--env`, `-e` | `docker` | Environment: docker or daytona |
 | `--concurrency`, `-c` | `4` | Max concurrent tasks (batch mode only) |
 | `--jobs-dir`, `-o` | `jobs` | Output directory |
-| `--sandbox-user` | `agent` | Sandbox user (null for root) |
+| `--sandbox-user` | `agent` | Sandbox user (`none` for root) |
+| `--skills-dir`, `-s` | — | Skills directory mounted into the sandbox |
+| `--agent-env`, `--ae` | — | Extra agent env var `KEY=VALUE` (repeatable) |
+
+#### Vertex AI example
+
+`google-vertex/` and `anthropic-vertex/` model prefixes auto-inject GCP ADC
+credentials from `~/.config/gcloud/application_default_credentials.json` and
+forward `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` from the host shell.
+No flags required if those are already set:
+
+```bash
+bench eval create -t tasks/my-task -a openclaw \
+  -m anthropic-vertex/claude-opus-4-6
+```
+
+Use `--ae` for any agent env vars not in the auto-inherit whitelist (e.g.
+`CLAUDE_CODE_USE_VERTEX=1` for the Claude Code CLI agent path).
 
 ### bench eval list
 
-List completed evaluations from a jobs directory.
+List recent evaluations as a table with reward, agent, and model. Single-task
+runs read the trial's `result.json`; batch runs read `summary.json`.
 
 ```bash
-bench eval list jobs/
+bench eval list                  # newest 20 from ./jobs
+bench eval list jobs/ -n 5       # newest 5 from ./jobs
 ```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `jobs_dir` (positional) | `jobs` | Directory to scan |
+| `--limit`, `-n` | `20` | Max rows to show (newest first) |
+
+### bench eval show
+
+Pretty-print one trial: header (task / agent / model / reward / timing), the
+list of tool calls, and the verifier's pass/fail counts plus each failed test
+name and first-line message.
+
+```bash
+bench eval show latest                       # newest trial under ./jobs
+bench eval show my-task__abc12345            # by trial name (or prefix)
+bench eval show jobs/2026-04-25__.../my-task__abc12345   # by full path
+bench eval show latest --full                # also dump tool call content
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `trial` (positional) | — | Trial dir, trial name, or `latest` |
+| `--jobs-dir`, `-o` | `jobs` | Where to look up bare trial names |
+| `--full` | `false` | Include tool call content (long output) |
 
 ---
 
