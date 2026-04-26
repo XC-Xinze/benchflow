@@ -349,16 +349,46 @@ class SDK:
 
     @staticmethod
     def _resolve_prompts(
-        task_path: Path, prompts: list[str | None] | None
+        task_path: Path,
+        prompts: list[str | None] | None,
+        skills_dir: str | Path | None = None,
     ) -> list[str]:
         """Read instruction.md and resolve prompt list."""
         instruction_path = task_path / "instruction.md"
         if not instruction_path.exists():
             raise FileNotFoundError(f"Task missing instruction.md: {task_path}")
         instruction = instruction_path.read_text().strip()
+        skill_hint = SDK._build_skill_instruction_hint(skills_dir)
         if prompts is None:
-            return [instruction]
-        return [p if p is not None else instruction for p in prompts]
+            return [SDK._append_skill_instruction_hint(instruction, skill_hint)]
+        return [
+            SDK._append_skill_instruction_hint(
+                p if p is not None else instruction,
+                skill_hint,
+            )
+            for p in prompts
+        ]
+
+    @staticmethod
+    def _build_skill_instruction_hint(skills_dir: str | Path | None) -> str | None:
+        if not skills_dir:
+            return None
+        from benchflow.skills import discover_skills
+
+        skills = discover_skills(skills_dir)
+        if not skills:
+            return None
+        skill_names = ", ".join(skill.name for skill in skills)
+        return (
+            f"Skills available at ~/.claude/skills: {skill_names}. "
+            "Read them before working on the task."
+        )
+
+    @staticmethod
+    def _append_skill_instruction_hint(prompt: str, hint: str | None) -> str:
+        if not hint or hint in prompt:
+            return prompt
+        return f"{prompt.rstrip()}\n\n{hint}"
 
     async def _start_env_and_upload(self, env, task_path: Path, timing: dict) -> None:
         """Start environment and upload task files."""
